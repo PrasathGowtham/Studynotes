@@ -1,0 +1,148 @@
+1. A React page has a search box with ~40 records and causes improper re-rendering. How can we solve the issue?
+Answer:
+The issue is typically caused by what happens on every keystroke rather than the array size:
+
+Use stable key props: Use a unique entity ID (key={item.id}) instead of the array index so React preserves DOM identity when the list filters or reorders.
+
+Isolate state and memoize the list: Move the search state into a dedicated child component, memoize the filtered array with useMemo, and wrap individual row components in React.memo.
+
+Defer or debounce updates: Use React's useDeferredValue for heavy synchronous UI rendering, or debounce (300ms) if the search triggers an API call.
+
+Avoid inline functions/objects on memoized rows and nested component definitions: Do not define components inside another component's render body, and stabilize callbacks passed to memoized children.
+
+JavaScript
+const RecordRow = memo(function RecordRow({ item }) {
+  return <div className="row">{item.name}</div>;
+});
+
+export default function SearchableList({ records }) {
+  const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
+
+  const filteredRecords = useMemo(() => {
+    const q = deferredQuery.trim().toLowerCase();
+    if (!q) return records;
+    return records.filter((item) => item.name.toLowerCase().includes(q));
+  }, [records, deferredQuery]);
+
+  return (
+    <div>
+      <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search..." />
+      {filteredRecords.map((item) => (
+        <RecordRow key={item.id} item={item} />
+      ))}
+    </div>
+  );
+}
+2. When is useCallback useful?
+Answer:useCallback caches a function reference across re-renders (prevFn === nextFn) unless its dependencies change. It is useful in three scenarios:
+
+Passing callbacks to React.memo child components: Prevents child components from re-rendering due to a newly created function reference on every parent render.
+
+Functions inside a useEffect dependency array: Prevents effects from re-running on every render or causing infinite loops.
+
+Returning functions from custom hooks: Keeps the returned API stable for consumers.
+
+(Skip useCallback for native HTML elements like <button onClick={...}>, non-memoized child components, or functions whose dependencies change on every render.)
+
+3. What is the difference between useCallback and useMemo, and when should I use each?
+Answer:
+
+useCallback(fn, deps) caches the function itself without executing it so its reference remains identical across renders. Use it for event handlers passed to React.memo children, functions in useEffect dependencies, or functions returned by custom hooks.
+
+useMemo(() => value, deps) executes the function during render and caches its return value. Use it for expensive calculations (filtering/sorting) or to preserve referential equality for derived objects and arrays passed to memoized children or useEffect.
+
+Feature	useCallback	useMemo
+What it caches	A function definition	The return value of executing a function
+Execution	Does not run the function; returns it	Runs the function during render when deps change
+Primary goal	Maintain stable function references	Avoid expensive recalculations and stabilize object/array references
+4. In a search field on a slow network, the user types "pen" and then "person", but "person" arrives first and "pen" overwrites it later. How can we solve this race condition?
+Answer:
+Cancel outdated in-flight requests or ignore stale responses using AbortController with debouncing in useEffect:
+
+JavaScript
+useEffect(() => {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    setResults([]);
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      setResults(data);
+    } catch (err) {
+      if (err.name !== 'AbortError') console.error(err);
+    }
+  }, 300);
+
+  return () => {
+    clearTimeout(timer);
+    controller.abort(); // Cancels the previous request when query changes
+  };
+}, [query]);
+(Alternative: Use a boolean let ignore = false cleanup flag inside useEffect for Promise helpers that do not support AbortSignal, or use TanStack Query / SWR.)
+
+5. A React page looks fine, but the price details section is flickering. What are the possible causes?
+Answer:
+
+Resetting state to null or loading = true on updates: Swapping the existing price for a loading skeleton on every recalculation or refetch causes a visual flash.
+
+Async useEffect calculation delay: Calculating or formatting the price inside useEffect instead of during render causes React to paint the old price first and update one frame later.
+
+Component defined inside another component: Declaring PriceDetails inside a parent component's render function forces React to unmount and remount it on every parent render.
+
+Unstable key prop: Passing a dynamic key (such as key={price} or key={Math.random()}) forces the DOM element to remount on every change.
+
+Overlapping API responses or rapid live ticks: Out-of-order responses or unthrottled WebSocket updates overwrite each other rapidly.
+
+6. The price details come from an API or live feed and flicker during updates. How do I stabilize it?
+Answer:
+
+Keep previous data visible during refetches: Only show a loading skeleton on the initial load (price === null). During subsequent updates, keep the previous price visible (optionally dimming opacity) until the new value arrives—or use placeholderData: keepPreviousData in TanStack Query.
+
+Throttle high-frequency live feeds: Buffer incoming WebSocket/SSE ticks in a useRef and flush them to state at a steady interval (e.g., every 250–500ms) using setInterval.
+
+Drop out-of-order updates: Track the latest server timestamp or sequence ID in a useRef and ignore packets older than the last applied update.
+
+Prevent horizontal digit jitter: Apply CSS font-variant-numeric: tabular-nums to the price container so changing digits keep equal horizontal width.
+
+JavaScript
+function LiveTicker({ symbol }) {
+  const [displayPrice, setDisplayPrice] = useState(null);
+  const latestPriceRef = useRef(null);
+  const lastTimestampRef = useRef(0);
+
+  useEffect(() => {
+    const ws = new WebSocket(`wss://example.com/prices/${symbol}`);
+
+    ws.onmessage = (event) => {
+      const { price, updatedAt } = JSON.parse(event.data);
+      if (updatedAt <= lastTimestampRef.current) return; // Ignore out-of-order packets
+      lastTimestampRef.current = updatedAt;
+      latestPriceRef.current = price;
+    };
+
+    const interval = setInterval(() => {
+      if (latestPriceRef.current !== null) {
+        setDisplayPrice(latestPriceRef.current);
+      }
+    }, 300);
+
+    return () => {
+      ws.close();
+      clearInterval(interval);
+    };
+  }, [symbol]);
+
+  return (
+    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+      {displayPrice !== null ? `$${displayPrice.toFixed(2)}` : '--'}
+    </span>
+  );
+}
